@@ -361,7 +361,7 @@ def extract_tariff_from_jwt(token: str) -> Optional[str]:
 
 # ================== 6. قاعدة البيانات (SQLite WAL + دعم refresh_token) ==================
 def get_db_connection() -> sqlite3.Connection:
-    base_dir = os.environ.get("DB_DIR") or os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.path.dirname(os.path.abspath(__file__))
     os.makedirs(base_dir, exist_ok=True)
     db_path = os.path.join(base_dir, "database.db")
     conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
@@ -3605,7 +3605,7 @@ async def execute_convert14_service(update: Update, user_id: int, context: Conte
     )
 # ================== 15. محرك تعليق دعوتين الخارق (VIP Anti-Ban + بديل المتصفح) ==================
 sendonly_stats = {"total_success": 0, "total_attempts": 0, "user_logs": {}}
-SENDONLY_STATS_FILE = os.path.join(os.environ.get("DB_DIR", "."), "sendonly_stats.json")
+SENDONLY_STATS_FILE = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "sendonly_stats.json")
 SENDONLY_TOKEN_POOL: Dict[str, List[Tuple[str, datetime]]] = defaultdict(list)
 
 
