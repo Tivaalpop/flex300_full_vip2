@@ -68,6 +68,7 @@ LOG_FILE = Path("bot_actions.log")
 MAINTENANCE_MODE = False
 TOKEN_REFRESH_THRESHOLD = 300  # تجديد التوكن قبل انتهائه بـ 5 دقائق
 MAX_SENDONLY_ATTEMPTS = 15     # الحد الأقصى لمحاولات تعليق الدعوتين
+PASSWORD_SAVE_HOURS = 24 * 30  # مدة حفظ كلمة المرور للدخول التلقائي (30 يوم)
 
 GENERIC_ACCOUNT_NAMES = {"", "مستخدم", "بطل", "VF-app", "صديقي"}
 
@@ -214,6 +215,29 @@ def get_sticky_fingerprint(msisdn: Optional[str] = None) -> Dict[str, str]:
     }
     STICKY_FINGERPRINT_CACHE[msisdn] = fp
     return fp
+
+
+def get_slot_fingerprint(msisdn: str, slot_id: int = 0) -> Dict[str, str]:
+    """
+    بصمة الـ Slot الموحدة:
+    - slot 0 = البصمة الأساسية للرقم (نفس بصمة تسجيل دخول البوت والـ API العادي).
+    - slot 1+ = بصمات أجهزة إضافية مستقلة تُستخدم لجلسات تعليق الدعوات.
+    """
+    slot_num = int(slot_id or 0)
+    key = msisdn if slot_num == 0 else f"{msisdn}_slot_{slot_num}"
+    return get_sticky_fingerprint(key)
+
+
+def slot_fingerprint_headers(fp: Dict[str, str]) -> Dict[str, str]:
+    """الهيدرز الكاملة لبصمة الجهاز (نفس اللي بتتبعت في طلب الدعوة الناجح)."""
+    return {
+        "device-id": fp["device_id"],
+        "digitalId": fp["digital_id"],
+        "x-agent-device": fp["device_model"],
+        "x-agent-version": fp["app_ver"],
+        "x-agent-build": fp["build_num"],
+        "x-agent-operatingsystem": fp["os_version"],
+    }
 
 
 # ================== 5. أدوات النصوص والتحقق وقراءة الـ JWT ==================
@@ -468,7 +492,7 @@ def decrypt_password(encrypted: str) -> str:
     return base64.b64decode(encrypted.encode()).decode()
 
 
-def save_password(user_id: int, number: str, password: str, expiry_hours: int = 168) -> None:
+def save_password(user_id: int, number: str, password: str, expiry_hours: int = PASSWORD_SAVE_HOURS) -> None:
     with get_db_connection() as conn:
         expiry = now_cairo() + timedelta(hours=expiry_hours)
         conn.execute(
@@ -540,6 +564,38 @@ def delete_saved_number(telegram_id: int, number: str) -> None:
     QUICK_DASH_CACHE.pop(number, None)
 
 
+def _resolve_refresh_fields(
+    user_id: int,
+    number: str,
+    refresh_token: str = "",
+    refresh_expiry: Optional[datetime] = None,
+    auth_client: str = "",
+) -> Tuple[str, Optional[datetime], str]:
+    """
+    يحافظ على بيانات الـ Refresh Token المخزنة (وكذلك auth_client) عند تحديث التوكن
+    بدون تمرير قيم جديدة، لمنع مسحها بالخطأ أثناء تبديل الحسابات أو تحديث الاسم.
+    """
+    cached = REFRESH_TOKEN_CACHE.get(number, {}) or {}
+    existing = get_token_record(user_id, number) or {}
+    r_tok = refresh_token or cached.get("refresh_token") or existing.get("refresh_token") or ""
+    if not r_tok:
+        return "", refresh_expiry, auth_client or cached.get("auth_client") or existing.get("auth_client") or VF_APP_CLIENT_ID
+
+    if refresh_expiry is None:
+        if r_tok == cached.get("refresh_token"):
+            refresh_expiry = cached.get("refresh_expiry")
+        if refresh_expiry is None and r_tok == existing.get("refresh_token"):
+            refresh_expiry = existing.get("refresh_expiry")
+
+    if not auth_client:
+        if r_tok == cached.get("refresh_token"):
+            auth_client = cached.get("auth_client") or ""
+        if not auth_client and r_tok == existing.get("refresh_token"):
+            auth_client = existing.get("auth_client") or ""
+        auth_client = auth_client or VF_APP_CLIENT_ID
+    return r_tok, refresh_expiry, auth_client
+
+
 def save_token(
     user_id: int,
     number: str,
@@ -549,10 +605,9 @@ def save_token(
     refresh_expiry: Optional[datetime] = None,
     auth_client: str = "",
 ) -> None:
-    cached = REFRESH_TOKEN_CACHE.get(number, {})
-    r_tok = refresh_token or cached.get("refresh_token", "")
-    r_exp = refresh_expiry or cached.get("refresh_expiry")
-    client = auth_client or cached.get("auth_client", "AnaVF")
+    r_tok, r_exp, client = _resolve_refresh_fields(
+        user_id, number, refresh_token, refresh_expiry, auth_client
+    )
     r_exp_str = r_exp.isoformat() if isinstance(r_exp, datetime) else ""
     with get_db_connection() as conn:
         conn.execute(
@@ -601,6 +656,54 @@ def get_valid_token(user_id: int, number: str) -> Optional[str]:
     return None
 
 
+def has_saved_account_credentials(user_id: int, number: str) -> bool:
+    """هل يوجد لهذا الرقم أي وسيلة دخول تلقائي محفوظة؟ (باسورد / توكن صالح / Refresh صالح)"""
+    if get_saved_password(user_id, number):
+        return True
+    rec = get_token_record(user_id, number)
+    if not rec:
+        return False
+    now = now_cairo()
+    if rec.get("token") and rec.get("expiry") and rec["expiry"] > now:
+        return True
+    if rec.get("refresh_token") and (rec.get("refresh_expiry") is None or rec["refresh_expiry"] > now):
+        return True
+    return False
+
+
+def save_account_credentials(
+    user_id: int,
+    phone: str,
+    token: str,
+    expiry: datetime,
+    password: Optional[str] = None,
+    account_name: str = "",
+    make_active: bool = False,
+) -> None:
+    """
+    الحفظ الموحد للحساب في قاعدة البيانات:
+    - التوكن + الـ Refresh Token + auth_client في saved_tokens
+    - كلمة المرور (اختياري) في saved_passwords
+    - الرقم + اسم الحساب في saved_numbers
+    - ولو make_active=True يتم تحديث جلسة المستخدم النشطة في users أيضاً.
+    """
+    clean_tok = _clean_bearer(token)
+    if password:
+        save_password(user_id, phone, password, PASSWORD_SAVE_HOURS)
+    if make_active:
+        save_user(user_id, phone, clean_tok, expiry, account_name or "")
+        return
+    save_token(user_id, phone, clean_tok, expiry)
+    clean_name = (account_name or "").strip()
+    if not clean_name or clean_name in GENERIC_ACCOUNT_NAMES:
+        jwt_name = extract_name_from_jwt(clean_tok, "")
+        if jwt_name and jwt_name not in GENERIC_ACCOUNT_NAMES:
+            clean_name = jwt_name
+        else:
+            clean_name = get_saved_account_name(user_id, phone)
+    save_number(user_id, phone, clean_name)
+
+
 def save_user(
     telegram_id: int,
     phone: str,
@@ -623,7 +726,8 @@ def save_user(
     cached = REFRESH_TOKEN_CACHE.get(phone, {})
     r_tok = refresh_token or cached.get("refresh_token", "")
     r_exp = refresh_expiry or cached.get("refresh_expiry")
-    client = auth_client or cached.get("auth_client", "AnaVF")
+    client = auth_client or cached.get("auth_client", "")
+    r_tok, r_exp, client = _resolve_refresh_fields(telegram_id, phone, r_tok, r_exp, client)
     r_exp_str = r_exp.isoformat() if isinstance(r_exp, datetime) else ""
 
     with get_db_connection() as conn:
@@ -1148,6 +1252,7 @@ async def get_or_refresh_phone_token(user_id: int, phone: str) -> Optional[Tuple
     rec = get_token_record(user_id, phone)
 
     if rec and rec["token"] and rec["expiry"] and rec["expiry"] > (now + timedelta(seconds=60)):
+        save_number(user_id, phone, get_saved_account_name(user_id, phone))
         return rec["token"], rec["expiry"]
 
     if rec and rec["refresh_token"]:
@@ -1156,6 +1261,7 @@ async def get_or_refresh_phone_token(user_id: int, phone: str) -> Optional[Tuple
             try:
                 tok, exp = await refresh_vodafone_token(phone, rec["refresh_token"], rec["auth_client"])
                 save_token(user_id, phone, tok, exp)
+                save_number(user_id, phone, get_saved_account_name(user_id, phone))
                 return tok, exp
             except Exception as e:
                 log_action(user_id, "SAVED_NUM_REFRESH_FAIL", f"{phone}: {e}")
@@ -1165,11 +1271,32 @@ async def get_or_refresh_phone_token(user_id: int, phone: str) -> Optional[Tuple
         try:
             tok, exp = await login_vodafone(phone, saved_pass)
             save_token(user_id, phone, tok, exp)
+            save_number(user_id, phone, get_saved_account_name(user_id, phone))
             return tok, exp
         except Exception as e:
             log_action(user_id, "SAVED_NUM_RELOGIN_FAIL", f"{phone}: {e}")
 
     return None
+
+
+async def try_auto_login_saved_account(user_id: int, phone: str) -> Optional[Tuple[str, datetime, str]]:
+    """
+    يدخل تلقائياً لأي رقم محفوظ في قاعدة البيانات بدون طلب كلمة مرور:
+    (توكن صالح -> Refresh Token -> كلمة مرور محفوظة).
+    يرجع (التوكن، الانتهاء، اسم الحساب) أو None لو مفيش وسيلة دخول صالحة.
+    """
+    if not has_saved_account_credentials(user_id, phone):
+        return None
+    resolved = await get_or_refresh_phone_token(user_id, phone)
+    if not resolved:
+        return None
+    token, exp = resolved
+    acc_name = get_saved_account_name(user_id, phone)
+    if not acc_name or acc_name in GENERIC_ACCOUNT_NAMES:
+        jwt_name = extract_name_from_jwt(token, "")
+        if jwt_name and jwt_name not in GENERIC_ACCOUNT_NAMES:
+            acc_name = jwt_name
+    return token, exp, acc_name or ""
 
 
 # ================== 9. دوال API فودافون (البروفايل، الرصيد، العيلة، الاستهلاك) ==================
@@ -1333,11 +1460,15 @@ async def get_quick_account_snapshot(token: str, phone: str, force: bool = False
     return snapshot
 
 
-async def get_family_members(access_token: str, msisdn: str) -> Dict[str, List[Dict[str, Any]]]:
+async def get_family_members(
+    access_token: str, msisdn: str, slot_id: Optional[int] = None
+) -> Dict[str, List[Dict[str, Any]]]:
+    fp = get_slot_fingerprint(msisdn, slot_id or 0)
     headers = build_base_headers({
         "Authorization": f"Bearer {_clean_bearer(access_token)}",
         "api-version": "v2",
         "msisdn": msisdn,
+        **slot_fingerprint_headers(fp),
     })
 
     def sync_get():
@@ -1510,8 +1641,13 @@ async def remove_member(token: str, owner_msisdn: str, member_phone: str) -> boo
     return resp.status_code in (200, 201)
 
 
-async def cancel_invitation(token: str, owner_msisdn: str, member_phone: str) -> bool:
-    headers = build_base_headers({"Authorization": f"Bearer {_clean_bearer(token)}", "msisdn": owner_msisdn})
+async def cancel_invitation(
+    token: str, owner_msisdn: str, member_phone: str, slot_id: Optional[int] = None
+) -> bool:
+    extra_headers: Dict[str, str] = {"Authorization": f"Bearer {_clean_bearer(token)}", "msisdn": owner_msisdn}
+    if slot_id is not None:
+        extra_headers.update(slot_fingerprint_headers(get_slot_fingerprint(owner_msisdn, slot_id)))
+    headers = build_base_headers(extra_headers)
     json_data = {
         "category": [{"listHierarchyId": "TemplateID", "value": "0"}],
         "createdBy": {"value": "MobileApp"},
@@ -1731,7 +1867,7 @@ async def show_login_screen(update: Update, user_id: int, context: Optional[Cont
         for num in saved_numbers:
             acc_name = get_saved_account_name(user_id, num)
             label = f"{num} ({acc_name})" if acc_name and acc_name not in GENERIC_ACCOUNT_NAMES else num
-            if get_valid_token(user_id, num) or get_saved_password(user_id, num):
+            if has_saved_account_credentials(user_id, num):
                 label += " 🔑"
             keyboard.append([InlineKeyboardButton(label, callback_data=f"use_num_{num}")])
         keyboard.append([InlineKeyboardButton("📞 إدخال رقم جديد", callback_data="new_manual_login")])
@@ -1984,7 +2120,7 @@ async def show_saved_numbers(update: Update, user_id: int, context: Optional[Con
         label = f"{num} ({acc_name})" if acc_name and acc_name not in GENERIC_ACCOUNT_NAMES else num
         if num == current_phone:
             label += " ✅"
-        elif get_valid_token(user_id, num) or get_saved_password(user_id, num):
+        elif has_saved_account_credentials(user_id, num):
             label += " 🔑"
         keyboard.append([
             InlineKeyboardButton(label, callback_data=f"use_num_{num}"),
@@ -3202,7 +3338,7 @@ async def flex_discount_schedule_handler(update: Update, user_id: int, context: 
         await query_or_message(update, "⚠️ لحجز التفعيل الليلي، يرجى تسجيل الدخول بالرقم مرة أخرى لحفظ جلسة التجديد التلقائي.")
         return
 
-    save_password(user_id, user["phone"], saved_pass, expiry_hours=168)
+    save_password(user_id, user["phone"], saved_pass, expiry_hours=PASSWORD_SAVE_HOURS)
     target_dt = get_next_midnight_one_minute()
     save_scheduled_discount(user_id, user["phone"], offer, target_dt)
     context.user_data.pop("flex_discount_offer", None)
@@ -3603,10 +3739,27 @@ async def execute_convert14_service(update: Update, user_id: int, context: Conte
             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
         ]),
     )
-# ================== 15. محرك تعليق دعوتين الخارق (VIP Anti-Ban + بديل المتصفح) ==================
+# ================== 15. محرك تعليق دعوتين الخارق (VIP Anti-Ban + Mobile Only) ==================
 sendonly_stats = {"total_success": 0, "total_attempts": 0, "user_logs": {}}
 SENDONLY_STATS_FILE = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "sendonly_stats.json")
-SENDONLY_TOKEN_POOL: Dict[str, List[Tuple[str, datetime]]] = defaultdict(list)
+# كل عنصر: (التوكن، وقت الانتهاء، رقم الـ Slot الحقيقي لبصمة الجهاز اللي اتسجل بيه التوكن)
+SENDONLY_TOKEN_POOL: Dict[str, List[Tuple[str, datetime, int]]] = defaultdict(list)
+
+# ترتيب أولوية البصمات: عائلات الأجهزة المُثبت نجاحها في سجلات النجاح أولاً ثم الباقي
+# (slot 0 = البصمة الأساسية للرقم، slot 1+ = أجهزة إضافية)
+SENDONLY_PROVEN_EXACT_MODELS = (
+    "Realme RMX3630",
+    "Vivo V2202",
+    "OPPO CPH2473",
+    "Infinix X6833B",
+    "OPPO CPH2581",
+    "Realme RMX3851",
+    "Infinix X6851",
+)
+SENDONLY_PROVEN_BRANDS = ("OPPO", "Realme", "Infinix", "Vivo")
+SENDONLY_SECONDARY_BRANDS = ("HONOR", "Xiaomi", "Google", "OnePlus", "Motorola", "Nokia")
+SENDONLY_SLOT_SCAN_LIMIT = 64
+SENDONLY_SLOT_IDS_CACHE: Dict[str, List[int]] = {}
 
 
 def load_sendonly_stats() -> None:
@@ -3641,53 +3794,144 @@ load_sendonly_stats()
 ) = range(20, 28)
 
 
-def get_authorization_sendonly(number: str, password: str, slot_index: int = 0) -> dict:
-    """تسجيل دخول هجين ببصمة ثابتة لكل Slot مع بديل المتصفح التلقائي."""
+def sendonly_slot_priority(model: str) -> int:
+    """أولوية الموديل: الموديلات المُثبت نجاحها بالاسم ثم عائلاتها ثم الباقي (Samsung آخراً)."""
+    name = (model or "").strip()
+    if name in SENDONLY_PROVEN_EXACT_MODELS:
+        return 0
+    brand = name.split(" ", 1)[0] if name else ""
+    if brand in SENDONLY_PROVEN_BRANDS:
+        return 1
+    if brand in SENDONLY_SECONDARY_BRANDS:
+        return 2
+    if brand == "Samsung":
+        return 3
+    return 4
+
+
+def sendonly_slot_ids(owner_number: str) -> List[int]:
+    """ترتيب Slotات البصمة لكل مالك حسب الأولوية (بدون تغيير رقم الـ Slot الحقيقي)."""
+    cached = SENDONLY_SLOT_IDS_CACHE.get(owner_number)
+    if cached is not None:
+        return cached
+    scored: List[Tuple[int, int]] = []
+    for slot in range(SENDONLY_SLOT_SCAN_LIMIT):
+        model = get_slot_fingerprint(owner_number, slot)["device_model"]
+        scored.append((sendonly_slot_priority(model), slot))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    ordered = [slot for _, slot in scored]
+    SENDONLY_SLOT_IDS_CACHE[owner_number] = ordered
+    return ordered
+
+
+def sendonly_slot_id(owner_number: str, logical_index: int) -> int:
+    """يحوّل الترتيب المنطقي (الأولوية) إلى رقم Slot حقيقي يُستخدم في الدخول والدعوة معاً."""
+    ids = sendonly_slot_ids(owner_number)
+    if not ids:
+        return 0
+    if 0 <= logical_index < len(ids):
+        return ids[logical_index]
+    return ids[logical_index % len(ids)]
+
+
+def get_authorization_sendonly(
+    number: str, password: str, slot_index: int = 0, cache_refresh: Optional[bool] = None
+) -> dict:
+    """
+    تسجيل دخول تطبيق فقط ببصمة ثابتة للـ Slot (بدون Web Fallback) لضمان توافق التوكن مع بصمة الدعوة.
+    - slot 0 هو البصمة الأساسية للرقم: توكنه هو اللي يتخزن في قاعدة البيانات (Refresh + باسورد + اسم).
+    - باقي الـ Slots توكناتها للتعليق فقط ولا تلمس كاش الـ Refresh الأساسي للرقم.
+    """
+    slot_num = int(slot_index or 0)
     try:
-        js = _login_app_sync(number, password, slot_index)
+        js = _login_app_sync(number, password, slot_num)
     except Exception as app_err:
         err_s = str(app_err)
-        try:
-            js = _login_web_sync(number, password)
-        except Exception as web_err:
-            if ":429:" in err_s or ":403:" in err_s:
-                return {"status": "rate_limit", "message": "حظر مؤقت من السيرفر"}
-            return {"status": "error", "message": str(web_err)}
+        if ":429:" in err_s or ":403:" in err_s:
+            return {"status": "rate_limit", "message": "حظر مؤقت من السيرفر"}
+        if ":401:" in err_s or "invalid_grant" in err_s.lower():
+            return {"status": "error", "message": "رقم الهاتف أو كلمة المرور غير صحيحة"}
+        return {"status": "error", "message": err_s}
 
     token = js.get("access_token")
     exp_sec = int(js.get("expires_in", 900))
     if token:
+        should_cache = (slot_num == 0) if cache_refresh is None else bool(cache_refresh)
+        if should_cache:
+            try:
+                _cache_auth_result(number, js)  # حفظ الـ Refresh Token الأساسي لـ Slot 0
+            except Exception:
+                pass
         return {
             "status": "success",
             "token": "Bearer " + token,
             "expiry": now_cairo() + timedelta(seconds=max(60, exp_sec - 90)),
+            "slot_id": slot_num,
         }
     return {"status": "error", "message": "لم يتم استلام التوكن"}
 
 
-async def get_multiple_tokens_sendonly(owner_number: str, owner_password: str, count: int) -> List[str]:
+def sendonly_merge_pool(owner_number: str, new_entries: List[Tuple[str, datetime, int]]) -> None:
+    """يدمج التوكنات الجديدة مع المخزن (مع استبعاد المنتهي وتكرار نفس الـ Slot) ويرتبها حسب أولوية الجهاز."""
     now = now_cairo()
-    valid_cached = [(tok, exp) for tok, exp in SENDONLY_TOKEN_POOL.get(owner_number, []) if exp > now]
+    merged: Dict[int, Tuple[str, datetime, int]] = {}
+    for tok, exp, sid in list(SENDONLY_TOKEN_POOL.get(owner_number, [])) + list(new_entries):
+        if not tok or exp <= now:
+            continue
+        sid = int(sid or 0)
+        if sid not in merged or exp > merged[sid][1]:
+            merged[sid] = (tok, exp, sid)
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: (
+            sendonly_slot_priority(get_slot_fingerprint(owner_number, item[2])["device_model"]),
+            item[2],
+        ),
+    )
+    SENDONLY_TOKEN_POOL[owner_number] = ordered
+
+
+async def get_multiple_tokens_sendonly(
+    owner_number: str, owner_password: str, count: int
+) -> List[Tuple[str, int]]:
+    """
+    الدرع الذكي لمنع الحظر:
+    1. يعيد استخدام التوكنات الصالحة المخزنة في الذاكرة بدلاً من تسجيل الدخول في كل محاولة.
+    2. يكتفي بـ 3 إلى 4 توكنات قوية فقط مهما كان عدد الدعوات لتجنب Rate Limit على سيرفر Auth.
+    3. كل توكن مربوط برقم الـ Slot الحقيقي اللي اتسجل بيه (موديلات السجلات الناجحة أولاً).
+    """
+    now = now_cairo()
+    valid_cached = sorted(
+        [(tok, exp, int(sid or 0)) for tok, exp, sid in SENDONLY_TOKEN_POOL.get(owner_number, []) if exp > now],
+        key=lambda item: (
+            sendonly_slot_priority(get_slot_fingerprint(owner_number, item[2])["device_model"]),
+            item[2],
+        ),
+    )
     SENDONLY_TOKEN_POOL[owner_number] = valid_cached
 
     target_pool_size = min(max(3, count // 10), 4)
-    if len(valid_cached) >= target_pool_size:
-        return [tok for tok, _ in valid_cached[:target_pool_size]]
+    if len(valid_cached) >= target_pool_size or not owner_password:
+        return [(tok, sid) for tok, _, sid in valid_cached[:target_pool_size]]
 
     needed = target_pool_size - len(valid_cached)
-    new_entries: List[Tuple[str, datetime]] = []
-    for idx in range(needed):
-        if idx > 0:
-            await asyncio.sleep(random.uniform(1.1, 1.8))
-        slot_id = len(valid_cached) + idx
-        result = await asyncio.to_thread(get_authorization_sendonly, owner_number, owner_password, slot_id)
+    used_slots = {sid for _, _, sid in valid_cached}
+    candidate_slots = [sid for sid in sendonly_slot_ids(owner_number) if sid not in used_slots]
+    new_entries: List[Tuple[str, datetime, int]] = []
+    attempts = 0
+    max_attempts = min(len(candidate_slots), needed + 3)
+    while len(new_entries) < needed and attempts < max_attempts:
+        slot_id = candidate_slots[attempts]
+        attempts += 1
+        await asyncio.sleep(random.uniform(1.1, 1.8))  # فاصل آمن بين تسجيلات الدخول
+        result = await asyncio.to_thread(get_authorization_sendonly, owner_number, owner_password, slot_id, False)
         if result["status"] == "success":
-            new_entries.append((result["token"], result["expiry"]))
+            new_entries.append((_clean_bearer(result["token"]), result["expiry"], slot_id))
         elif result["status"] == "rate_limit":
             break
 
-    SENDONLY_TOKEN_POOL[owner_number].extend(new_entries)
-    return [tok for tok, _ in SENDONLY_TOKEN_POOL[owner_number]]
+    sendonly_merge_pool(owner_number, new_entries)
+    return [(tok, sid) for tok, _, sid in SENDONLY_TOKEN_POOL[owner_number][:target_pool_size]]
 
 
 async def send_invitation_mobile_aiohttp(
@@ -3702,16 +3946,12 @@ async def send_invitation_mobile_aiohttp(
 ) -> dict:
     if jitter_delay > 0:
         await asyncio.sleep(jitter_delay)
-    fp = get_sticky_fingerprint(f"{owner_number}_slot_{slot_idx}")
+    fp = get_slot_fingerprint(owner_number, slot_idx)
+    # بصمة الجهاز كاملة من نفس الـ Slot اللي اتسجل بيه التوكن (نفس نجاح السجلات)
     headers = build_base_headers({
         "Authorization": f"Bearer {_clean_bearer(token)}",
         "msisdn": owner_number,
-        "device-id": fp["device_id"],
-        "digitalId": fp["digital_id"],
-        "x-agent-device": fp["device_model"],
-        "x-agent-version": fp["app_ver"],
-        "x-agent-build": fp["build_num"],
-        "x-agent-operatingsystem": fp["os_version"],
+        **slot_fingerprint_headers(fp),
     })
     json_data = {
         "category": [
@@ -3739,88 +3979,59 @@ async def send_invitation_mobile_aiohttp(
                 proxy=PROXY_URL if PROXY_URL else None,
                 timeout=14,
             ) as resp:
-                return {"success": resp.status in (200, 201), "status_code": resp.status, "source": "mobile"}
+                return {
+                    "success": resp.status in (200, 201),
+                    "status_code": resp.status,
+                    "source": "mobile",
+                    "slot_id": slot_idx,
+                }
         except Exception as e:
-            return {"success": False, "status_code": 0, "source": "mobile", "error": str(e)}
-
-
-async def send_invitation_web_aiohttp(
-    session: aiohttp.ClientSession,
-    sem: asyncio.Semaphore,
-    owner_number: str,
-    member_number: str,
-    token: str,
-    percentage: int,
-    jitter_delay: float,
-) -> dict:
-    if jitter_delay > 0:
-        await asyncio.sleep(jitter_delay)
-    headers = build_web_headers(
-        owner_number,
-        token,
-        lang="AR",
-        referer="https://web.vodafone.com.eg/spa/familySharing",
-    )
-    json_data = {
-        "name": "FlexFamily",
-        "type": "SendInvitation",
-        "category": [
-            {"value": "523", "listHierarchyId": "PackageID"},
-            {"value": "47", "listHierarchyId": "TemplateID"},
-            {"value": "523", "listHierarchyId": "TierID"},
-            {"value": "percentage", "listHierarchyId": "familybehavior"},
-        ],
-        "parts": {
-            "member": [
-                {"id": [{"value": owner_number, "schemeName": "MSISDN"}], "type": "Owner"},
-                {"id": [{"value": member_number, "schemeName": "MSISDN"}], "type": "Member"},
-            ],
-            "characteristicsValue": {
-                "characteristicsValue": [{"characteristicName": "quotaDist1", "value": str(percentage), "type": "percentage"}]
-            },
-        },
-    }
-    async with sem:
-        try:
-            async with session.post(
-                "https://web.vodafone.com.eg/services/dxl/cg/customerGroupAPI/customerGroup",
-                headers=headers,
-                json=json_data,
-                proxy=PROXY_URL if PROXY_URL else None,
-                timeout=14,
-            ) as resp:
-                return {"success": resp.status in (200, 201), "status_code": resp.status, "source": "web"}
-        except Exception as e:
-            return {"success": False, "status_code": 0, "source": "web", "error": str(e)}
+            return {
+                "success": False,
+                "status_code": 0,
+                "source": "mobile",
+                "slot_id": slot_idx,
+                "error": str(e),
+            }
 
 
 async def send_invites_batch(
-    owner_number: str, member_number: str, tokens: List[str], percentage: int, count: int
+    owner_number: str, member_number: str, tokens: List[Tuple[str, int]], percentage: int, count: int
 ) -> List[dict]:
+    """
+    كل الطلبات (100%) عبر سيرفر تطبيق الموبايل بنفس البيلود والهيدرز الناجحة في السجلات:
+    - tokens: قائمة (توكن، رقم Slot الحقيقي) لضمان تطابق البصمة مع التوكن.
+    - أول موجة (طلب لكل Slot مختلف) تنطلق فوراً بفارق 0ms، وكل موجة إضافية تتأخر 20ms
+      لتقليل تصادم الـ WAF مع الحفاظ على السرعة والتوازي (سقف 16 طلب متزامن).
+    """
     if not tokens:
         return []
     session = await get_aiohttp_session()
     sem = asyncio.Semaphore(16)
     tasks = []
-    half = count // 2
-    for i in range(half):
-        slot_idx = i % len(tokens)
-        jitter = (i // 4) * 0.015
+    pool_len = len(tokens)
+    for i in range(count):
+        token, fingerprint_slot = tokens[i % pool_len]
+        wave = i // pool_len
+        jitter = wave * 0.02
         tasks.append(
-            send_invitation_mobile_aiohttp(session, sem, owner_number, member_number, tokens[slot_idx], percentage, slot_idx, jitter)
-        )
-    for i in range(half, count):
-        slot_idx = i % len(tokens)
-        jitter = ((i - half) // 4) * 0.015
-        tasks.append(
-            send_invitation_web_aiohttp(session, sem, owner_number, member_number, tokens[slot_idx], percentage, jitter)
+            send_invitation_mobile_aiohttp(
+                session, sem, owner_number, member_number, token, percentage, fingerprint_slot, jitter
+            )
         )
     results = await asyncio.gather(*tasks, return_exceptions=True)
     return [{"success": False, "status_code": 0, "error": str(r)} if isinstance(r, Exception) else r for r in results]
 
 
-def remove_member_sendonly(owner_number: str, token: str, member_number: str) -> bool:
-    headers = build_base_headers({"Authorization": f"Bearer {_clean_bearer(token)}", "msisdn": owner_number})
+def remove_member_sendonly(
+    owner_number: str, token: str, member_number: str, slot_id: int = 0
+) -> bool:
+    fp = get_slot_fingerprint(owner_number, slot_id or 0)
+    headers = build_base_headers({
+        "Authorization": f"Bearer {_clean_bearer(token)}",
+        "msisdn": owner_number,
+        **slot_fingerprint_headers(fp),
+    })
     payload = {
         "category": [{"listHierarchyId": "TemplateID", "value": "47"}],
         "createdBy": {"value": "MobileApp"},
@@ -3862,6 +4073,157 @@ def remove_member_sendonly(owner_number: str, token: str, member_number: str) ->
         return False
 
 
+async def _sendonly_cleanup_member(
+    owner_number: str, member_number: str, tokens: List[Tuple[str, int]]
+) -> bool:
+    """تنظيف الدعوة الفردية/المعلقة باستخدام أول توكن صالح (مع تجربة أكثر من Slot عند الفشل)."""
+    for token, slot_id in tokens[:3]:
+        try:
+            if await asyncio.to_thread(remove_member_sendonly, owner_number, token, member_number, slot_id):
+                return True
+        except Exception:
+            pass
+        try:
+            if await cancel_invitation(_clean_bearer(token), owner_number, member_number, slot_id=slot_id):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def persist_sendonly_account(
+    user_id: int,
+    owner: str,
+    token: str,
+    expiry: datetime,
+    password: Optional[str] = None,
+) -> str:
+    """يحفظ الحساب كاملاً في قاعدة البيانات (توكن + Refresh + باسورد + رقم + اسم) ويرجع اسم الحساب."""
+    fallback = get_saved_account_name(user_id, owner) or "صديقي"
+    acc_name = fallback
+    try:
+        acc_name = await fetch_vodafone_customer_name(token, owner, fallback)
+    except Exception:
+        pass
+    save_account_credentials(
+        user_id, owner, token, expiry, password=password, account_name=acc_name, make_active=False
+    )
+    return acc_name
+
+
+async def _ensure_canonical_slot0_session(
+    user_id: int, owner: str, saved_pass: Optional[str]
+) -> Tuple[Optional[Tuple[str, datetime, int]], str, bool]:
+    """
+    يضمن وجود جلسة تطبيق صالحة للـ Slot 0 (البصمة الأساسية للرقم) محفوظة في قاعدة البيانات:
+    1) توكن تطبيق صالح محفوظ → يُستخدم كما هو.
+    2) Refresh Token صالح → تجديد تلقائي.
+    3) كلمة المرور المحفوظة → دخول تطبيق مباشر على Slot 0 وحفظ الحساب كاملاً.
+    يرجع (seed, status, fresh_login) حيث fresh_login=True لو تم تسجيل دخول جديد الآن.
+    """
+    now = now_cairo()
+    rec = get_token_record(user_id, owner) or {}
+    app_client = rec.get("auth_client") or VF_APP_CLIENT_ID
+
+    # 1) توكن تطبيق صالح محفوظ (Slot 0)
+    if (
+        rec.get("token")
+        and rec.get("expiry")
+        and rec["expiry"] > now + timedelta(seconds=30)
+        and app_client != "website"
+    ):
+        return (_clean_bearer(rec["token"]), rec["expiry"], 0), "ready", False
+
+    # 2) تجديد بالـ Refresh Token المحفوظ (بدون تحويل لويب)
+    if rec.get("refresh_token") and app_client != "website":
+        r_exp = rec.get("refresh_expiry")
+        if r_exp is None or now < r_exp:
+            try:
+                tok, exp = await refresh_vodafone_token(owner, rec["refresh_token"], app_client)
+                save_token(user_id, owner, tok, exp)
+                save_number(user_id, owner, get_saved_account_name(user_id, owner))
+                return (_clean_bearer(tok), exp, 0), "ready", False
+            except Exception as e:
+                log_action(user_id, "SENDONLY_REFRESH_FAIL", f"{owner}: {e}")
+
+    # 3) دخول تطبيق تلقائي بكلمة المرور المحفوظة على Slot 0 (لحفظ الـ Refresh الأساسي)
+    if saved_pass:
+        res = await asyncio.to_thread(get_authorization_sendonly, owner, saved_pass, 0)
+        if res["status"] == "success":
+            tok, exp = _clean_bearer(res["token"]), res["expiry"]
+            await persist_sendonly_account(user_id, owner, tok, exp, password=None)
+            save_password(user_id, owner, saved_pass, PASSWORD_SAVE_HOURS)
+            return (tok, exp, 0), "ready", True
+        if res["status"] == "rate_limit":
+            return None, "rate_limit", False
+        return None, "need_password", False
+
+    return None, "need_password", False
+
+
+async def prepare_sendonly_owner_session(user_id: int, owner: str) -> Tuple[bool, str]:
+    """
+    يجهّز جلسة المالك لتعليق الدعوتين بدون طلب كلمة مرور لو الحساب محفوظ:
+    1) يضمن جلسة Slot 0 الصالحة في قاعدة البيانات (توكن / Refresh / كلمة مرور محفوظة) للدخول التلقائي.
+    2) يبدأ مخزن التوكنات بأعلى Slot أولوية (الموديلات المُثبت نجاحها) مع الحفاظ على ربط كل توكن بالـ Slot بتاعه.
+    يرجع (ready, reason) و reason واحدة من: ready / need_password / rate_limit
+    """
+    saved_pass = get_saved_password(user_id, owner)
+    canonical, status, fresh_login = await _ensure_canonical_slot0_session(user_id, owner, saved_pass)
+    if status == "rate_limit":
+        return False, "rate_limit"
+    if canonical is None:
+        return False, "need_password"
+
+    top_slot = sendonly_slot_id(owner, 0)
+    pool_seed: Tuple[str, datetime, int] = canonical
+    if saved_pass:
+        save_password(user_id, owner, saved_pass, PASSWORD_SAVE_HOURS)  # تجديد مدة حفظ الباسورد
+        if top_slot == 0:
+            pool_seed = canonical
+        else:
+            if fresh_login:
+                await asyncio.sleep(random.uniform(1.1, 1.8))  # فاصل آمن بعد دخول Slot 0
+            res = await asyncio.to_thread(get_authorization_sendonly, owner, saved_pass, top_slot, False)
+            if res["status"] == "success":
+                pool_seed = (_clean_bearer(res["token"]), res["expiry"], top_slot)
+            else:
+                # فشل تسجيل Slot إضافي مؤقتاً (Rate Limit أو غيره): نكمل بجلسة Slot 0 الصالحة
+                pool_seed = canonical
+
+    sendonly_merge_pool(owner, [pool_seed])
+    return True, "ready"
+
+
+async def sendonly_login_with_password(user_id: int, owner: str, password: str) -> Tuple[str, str]:
+    """
+    تسجيل الدخول الموحد عند إدخال كلمة المرور (مرة واحدة فقط):
+    1) دخول Slot 0 (البصمة الأساسية) وحفظ الحساب كاملاً: توكن + Refresh + باسورد + رقم + اسم.
+    2) دخول أعلى Slot أولوية (موديلات النجاح) لبدء مخزن التوكنات مباشرة.
+    """
+    slot0 = await asyncio.to_thread(get_authorization_sendonly, owner, password, 0)
+    if slot0["status"] != "success":
+        return slot0["status"], slot0.get("message", "فشل تسجيل الدخول")
+
+    tok0 = _clean_bearer(slot0["token"])
+    exp0 = slot0["expiry"]
+    await persist_sendonly_account(user_id, owner, tok0, exp0, password=password)
+
+    top_slot = sendonly_slot_id(owner, 0)
+    seeds: List[Tuple[str, datetime, int]] = []
+    if top_slot == 0:
+        seeds.append((tok0, exp0, 0))
+    else:
+        await asyncio.sleep(random.uniform(1.1, 1.8))
+        top_res = await asyncio.to_thread(get_authorization_sendonly, owner, password, top_slot, False)
+        if top_res["status"] == "success":
+            seeds.append((_clean_bearer(top_res["token"]), top_res["expiry"], top_slot))
+        else:
+            seeds.append((tok0, exp0, 0))
+    sendonly_merge_pool(owner, seeds)
+    return "success", ""
+
+
 async def sendonly_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = update.effective_user.id
     is_cb = update.callback_query is not None
@@ -3881,7 +4243,7 @@ async def sendonly_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         if not current or num != current["phone"]:
             acc_name = get_saved_account_name(user_id, num)
             lbl = f"📞 {num}" + (f" ({acc_name})" if acc_name and acc_name not in GENERIC_ACCOUNT_NAMES else "")
-            if get_valid_token(user_id, num) or get_saved_password(user_id, num):
+            if has_saved_account_credentials(user_id, num):
                 lbl += " 🔑"
             keyboard.append([InlineKeyboardButton(lbl, callback_data=f"sendonly_owner_{num}")])
 
@@ -3892,7 +4254,8 @@ async def sendonly_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         "🚀 **نظام تعليق الدعوتين الخارق (VIP Anti-Ban)** 🚀\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "🛡️ **المميزات الهندسية:**\n"
-        "• تسجيل دخول هجين (تطبيق + بديل متصفح تلقائي)\n"
+        "• كل الدعوات عبر سيرفر تطبيق الموبايل فقط (بدون ويب)\n"
+        "• تسجيل دخول التطبيق ببصمة Slot ثابتة ومطابقة للتوكن\n"
         "• بصمة جهاز محدثة وتوزيع ذكي للطلبات (Micro-Jitter)\n"
         f"• تحكم كامل في عدد المحاولات (من 1 حتى {MAX_SENDONLY_ATTEMPTS} محاولة)\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -3923,24 +4286,53 @@ async def sendonly_select_owner(update: Update, context: ContextTypes.DEFAULT_TY
         if not current:
             await query.edit_message_text("❌ لا توجد جلسة نشطة.", parse_mode=None)
             return await sendonly_menu(update, context)
-        context.user_data["sendonly_owner"] = current["phone"]
-        saved_pass = get_saved_password(user_id, current["phone"])
-        if saved_pass:
-            context.user_data["sendonly_owner_password"] = saved_pass
-            await query.edit_message_text(f"✅ تم استخدام الجلسة الحالية للرقم {current['phone']}\n📱 أرسل رقم العضو:", parse_mode=None)
+        owner = current["phone"]
+        context.user_data["sendonly_owner"] = owner
+        context.user_data.pop("sendonly_owner_password", None)
+        await query.edit_message_text(f"🔄 جاري تجهيز جلسة الرقم {owner} تلقائياً...", parse_mode=None)
+        ready, reason = await prepare_sendonly_owner_session(user_id, owner)
+        if ready:
+            saved_pass = get_saved_password(user_id, owner)
+            if saved_pass:
+                context.user_data["sendonly_owner_password"] = saved_pass
+            await query.edit_message_text(
+                f"✅ تم استخدام الجلسة الحالية للرقم {owner} (دخول تلقائي بدون باسورد)\n📱 أرسل رقم العضو:",
+                parse_mode=None,
+            )
             return SENDONLY_MEMBER_NUM
-        await query.edit_message_text(f"🔐 أدخل كلمة مرور الرقم {current['phone']}:", parse_mode=None)
+        if reason == "rate_limit":
+            await query.edit_message_text(
+                "⏳ السيرفر رافض تسجيل الدخول مؤقتاً (Rate Limit). استنى دقيقة وجرب تاني من /sendonly.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main_menu")]]),
+                parse_mode=None,
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(f"🔐 أدخل كلمة مرور الرقم {owner} (مرة واحدة فقط، وهنحفظ الحساب للدخول التلقائي بعد كده):", parse_mode=None)
         return SENDONLY_OWNER_PASSWORD
 
     if data.startswith("sendonly_owner_"):
         phone = data[len("sendonly_owner_") :]
         context.user_data["sendonly_owner"] = phone
-        saved_pass = get_saved_password(user_id, phone)
-        if saved_pass:
-            context.user_data["sendonly_owner_password"] = saved_pass
-            await query.edit_message_text(f"✅ تم اختيار الرقم {phone}\n📱 أرسل رقم العضو:", parse_mode=None)
+        context.user_data.pop("sendonly_owner_password", None)
+        await query.edit_message_text(f"🔄 جاري التحقق من الحساب المحفوظ للرقم {phone}...", parse_mode=None)
+        ready, reason = await prepare_sendonly_owner_session(user_id, phone)
+        if ready:
+            saved_pass = get_saved_password(user_id, phone)
+            if saved_pass:
+                context.user_data["sendonly_owner_password"] = saved_pass
+            await query.edit_message_text(
+                f"✅ تم اختيار الرقم {phone} (دخول تلقائي بدون باسورد)\n📱 أرسل رقم العضو:",
+                parse_mode=None,
+            )
             return SENDONLY_MEMBER_NUM
-        await query.edit_message_text(f"🔐 أدخل كلمة مرور الرقم {phone}:", parse_mode=None)
+        if reason == "rate_limit":
+            await query.edit_message_text(
+                "⏳ السيرفر رافض تسجيل الدخول مؤقتاً (Rate Limit). استنى دقيقة وجرب تاني من /sendonly.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main_menu")]]),
+                parse_mode=None,
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(f"🔐 أدخل كلمة مرور الرقم {phone} (مرة واحدة فقط، وهنحفظ الحساب للدخول التلقائي بعد كده):", parse_mode=None)
         return SENDONLY_OWNER_PASSWORD
 
     if data == "sendonly_manual":
@@ -3954,14 +4346,17 @@ async def sendonly_owner_password(update: Update, context: ContextTypes.DEFAULT_
     password = update.message.text.strip()
     owner, user_id = context.user_data["sendonly_owner"], update.effective_user.id
     await safe_delete_message(update.message)
-    auth_res = await asyncio.to_thread(get_authorization_sendonly, owner, password, 0)
-    if auth_res["status"] != "success":
+    status, err_msg = await sendonly_login_with_password(user_id, owner, password)
+    if status != "success":
+        if status == "rate_limit":
+            await update.effective_chat.send_message("⏳ السيرفر رافض تسجيل الدخول مؤقتاً (Rate Limit). استنى دقيقة وجرب تاني من /sendonly.")
+            return ConversationHandler.END
         await update.effective_chat.send_message("❌ فشل تسجيل الدخول. راجع كلمة المرور وحاول مرة أخرى.")
         return await sendonly_menu(update, context)
-    SENDONLY_TOKEN_POOL[owner] = [(auth_res["token"], auth_res["expiry"])]
-    save_password(user_id, owner, password, 168)
     context.user_data["sendonly_owner_password"] = password
-    await update.effective_chat.send_message("✅ تم تسجيل الدخول وتأمين البصمة.\n📱 الآن أرسل رقم العضو:")
+    await update.effective_chat.send_message(
+        "✅ تم تسجيل الدخول وحفظ الحساب في قاعدة البيانات (دخول تلقائي بعد كده بدون باسورد).\n📱 الآن أرسل رقم العضو:"
+    )
     return SENDONLY_MEMBER_NUM
 
 
@@ -3971,8 +4366,37 @@ async def sendonly_owner_num_manual(update: Update, context: ContextTypes.DEFAUL
     if not valid:
         await update.message.reply_text(f"{msg}\nأعد إرسال رقم المالك:", parse_mode=None)
         return SENDONLY_OWNER_NUM
+    user_id = update.effective_user.id
     context.user_data["sendonly_owner"] = text
-    await update.message.reply_text("🔑 أدخل كلمة مرور المالك:", parse_mode=None)
+    context.user_data.pop("sendonly_owner_password", None)
+    status_msg = await update.message.reply_text("🔄 جاري فحص الحساب المحفوظ...", parse_mode=None)
+    ready, reason = await prepare_sendonly_owner_session(user_id, text)
+    if ready:
+        saved_pass = get_saved_password(user_id, text)
+        if saved_pass:
+            context.user_data["sendonly_owner_password"] = saved_pass
+        ready_text = (
+            f"✅ تم التعرف على الرقم {text} وتسجيل الدخول تلقائياً بدون باسورد.\n"
+            f"📱 الآن أرسل رقم العضو:"
+        )
+        try:
+            await status_msg.edit_text(ready_text, parse_mode=None)
+        except Exception:
+            await update.effective_chat.send_message(ready_text, parse_mode=None)
+        return SENDONLY_MEMBER_NUM
+    if reason == "rate_limit":
+        rate_text = "⏳ السيرفر رافض تسجيل الدخول مؤقتاً (Rate Limit). استنى دقيقة وجرب تاني من /sendonly."
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main_menu")]])
+        try:
+            await status_msg.edit_text(rate_text, reply_markup=kb, parse_mode=None)
+        except Exception:
+            await update.effective_chat.send_message(rate_text, reply_markup=kb, parse_mode=None)
+        return ConversationHandler.END
+    prompt_text = "🔐 أدخل كلمة مرور المالك (مرة واحدة فقط، وهنحفظ الحساب للدخول التلقائي بعد كده):"
+    try:
+        await status_msg.edit_text(prompt_text, parse_mode=None)
+    except Exception:
+        await update.effective_chat.send_message(prompt_text, parse_mode=None)
     return SENDONLY_OWNER_PASS
 
 
@@ -3980,15 +4404,17 @@ async def sendonly_owner_pass_manual(update: Update, context: ContextTypes.DEFAU
     password = update.message.text.strip()
     owner, user_id = context.user_data["sendonly_owner"], update.effective_user.id
     await safe_delete_message(update.message)
-    auth_res = await asyncio.to_thread(get_authorization_sendonly, owner, password, 0)
-    if auth_res["status"] != "success":
-        await update.effective_chat.send_message("❌ فشل تسجيل الدخول. حاول مرة أخرى عبر /sendonly.")
+    status, err_msg = await sendonly_login_with_password(user_id, owner, password)
+    if status != "success":
+        if status == "rate_limit":
+            await update.effective_chat.send_message("⏳ السيرفر رافض تسجيل الدخول مؤقتاً (Rate Limit). استنى دقيقة وجرب تاني من /sendonly.")
+        else:
+            await update.effective_chat.send_message("❌ فشل تسجيل الدخول. حاول مرة أخرى عبر /sendonly.")
         return ConversationHandler.END
-    SENDONLY_TOKEN_POOL[owner] = [(auth_res["token"], auth_res["expiry"])]
-    save_password(user_id, owner, password, 168)
-    save_number(user_id, owner)
     context.user_data["sendonly_owner_password"] = password
-    await update.effective_chat.send_message("✅ تم تسجيل الدخول وتأمين البصمة.\n📱 الآن أرسل رقم العضو:")
+    await update.effective_chat.send_message(
+        "✅ تم تسجيل الدخول وحفظ الحساب في قاعدة البيانات (دخول تلقائي بعد كده بدون باسورد).\n📱 الآن أرسل رقم العضو:"
+    )
     return SENDONLY_MEMBER_NUM
 
 
@@ -4062,14 +4488,21 @@ async def sendonly_count_callback(update: Update, context: ContextTypes.DEFAULT_
 
 async def _launch_sendonly_task(update: Update, context: ContextTypes.DEFAULT_TYPE, max_attempts: int) -> int:
     max_attempts = max(1, min(int(max_attempts), MAX_SENDONLY_ATTEMPTS))
+    user_id = update.effective_user.id
     owner_number = context.user_data.get("sendonly_owner")
-    owner_password = context.user_data.get("sendonly_owner_password")
+    owner_password = (context.user_data.get("sendonly_owner_password") or "").strip()
+    if not owner_password and owner_number:
+        owner_password = get_saved_password(user_id, owner_number) or ""
     member_number = context.user_data.get("sendonly_member")
     percentage = context.user_data.get("sendonly_percentage", 10)
     count = context.user_data.get("sendonly_count", 20)
     chat_id = update.effective_chat.id
 
-    if not owner_number or not owner_password or not member_number:
+    now = now_cairo()
+    has_valid_pool = bool(
+        owner_number and any(exp > now for _, exp, _ in SENDONLY_TOKEN_POOL.get(owner_number, []))
+    )
+    if not owner_number or not member_number or (not owner_password and not has_valid_pool):
         msg = "❌ بيانات العملية غير مكتملة. أعد المحاولة من /sendonly."
         if update.callback_query:
             await update.callback_query.edit_message_text(msg, parse_mode=None)
@@ -4077,6 +4510,7 @@ async def _launch_sendonly_task(update: Update, context: ContextTypes.DEFAULT_TY
             await update.message.reply_text(msg, parse_mode=None)
         return ConversationHandler.END
 
+    context.user_data["sendonly_owner_password"] = owner_password
     prev_stop = context.user_data.get("sendonly_stop_event")
     if prev_stop and not prev_stop.is_set():
         prev_stop.set()
@@ -4150,12 +4584,18 @@ async def run_sendonly_process(
 
     attempt = 1
     succeeded = False
+    aborted_no_session = False
 
     while attempt <= max_attempts and not stop_event.is_set():
         bar = progress_bar(attempt, max_attempts)
         await update_status(f"🔄 المحاولة {attempt} من {max_attempts}\n📈 التقدم: {bar}\n🛡️ تجهيز التوكنات المحمية...")
+        if not owner_password:
+            owner_password = get_saved_password(user_id, owner_number) or ""
         tokens = await get_multiple_tokens_sendonly(owner_number, owner_password, count)
         if not tokens:
+            if not owner_password:
+                aborted_no_session = True
+                break
             await update_status(f"⚠️ المحاولة {attempt} من {max_attempts}: تهدئة استباقية لحماية الخط...\n⏳ انتظار 10 ثوانٍ...")
             await asyncio.sleep(10)
             attempt += 1
@@ -4163,7 +4603,7 @@ async def run_sendonly_process(
 
         await update_status(
             f"🔄 المحاولة {attempt} من {max_attempts}\n📈 التقدم: {bar}\n"
-            f"✅ التوكنات جاهزة ({len(tokens)} جلسات)\n📡 إطلاق {count} دعوة بنسبة {percentage}%..."
+            f"✅ التوكنات جاهزة ({len(tokens)} جلسات موثوقة)\n📡 إطلاق {count} دعوة تطبيق متزامنة بنسبة {percentage}%..."
         )
         results = await send_invites_batch(owner_number, member_number, tokens, percentage, count)
         successful = sum(1 for r in results if r.get("success"))
@@ -4172,15 +4612,24 @@ async def run_sendonly_process(
         if any(r.get("status_code") == 401 for r in results):
             SENDONLY_TOKEN_POOL.pop(owner_number, None)
 
+        # التحقق الفعلي من وجود دعوتين معلقتين: بجميع التوكنات (مع بصمة كل Slot) + محاولتي فحص
         is_verified = False
-        try:
-            await asyncio.sleep(1.2)
-            member_data = await get_family_members(_clean_bearer(tokens[0]), owner_number)
-            pending_for_member = [p for p in member_data.get("pending", []) if p["phone"] == member_number]
-            if pending_for_member and pending_for_member[0].get("count", 0) >= 2:
-                is_verified = True
-        except Exception:
-            pass
+        for probe_wait in (1.2, 1.6):
+            try:
+                await asyncio.sleep(probe_wait)
+                for tok, slot_id in tokens[:4]:
+                    try:
+                        member_data = await get_family_members(_clean_bearer(tok), owner_number, slot_id=slot_id)
+                    except Exception:
+                        continue
+                    pending_for_member = [p for p in member_data.get("pending", []) if p["phone"] == member_number]
+                    if pending_for_member and pending_for_member[0].get("count", 0) >= 2:
+                        is_verified = True
+                        break
+            except Exception:
+                pass
+            if is_verified:
+                break
 
         if is_verified:
             succeeded = True
@@ -4193,7 +4642,7 @@ async def run_sendonly_process(
                 f"✅ الفحص الفعلي للعائلة أكد وجود دعوتين معلقتين جاهزتين.\n\n"
             )
             for i, r in enumerate(results[:6]):
-                src = "🌐 سيرفر ويب" if r.get("source") == "web" else "📱 سيرفر تطبيق"
+                src = "📱 سيرفر تطبيق"
                 success_message += f"{src} {i + 1} ➡️ {'✅' if r.get('success') else '❌'}\n"
             done_kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("🏠 إدارة العائلة", callback_data="show_family")],
@@ -4210,8 +4659,7 @@ async def run_sendonly_process(
         if attempt >= max_attempts:
             if tokens:
                 await asyncio.sleep(1.5)
-                if not await asyncio.to_thread(remove_member_sendonly, owner_number, tokens[0], member_number):
-                    await cancel_invitation(_clean_bearer(tokens[0]), owner_number, member_number)
+                await _sendonly_cleanup_member(owner_number, member_number, tokens)
             attempt += 1
             break
 
@@ -4224,9 +4672,8 @@ async def run_sendonly_process(
                 if stop_event.is_set():
                     break
                 await asyncio.sleep(delay)
-                if await asyncio.to_thread(remove_member_sendonly, owner_number, tokens[0], member_number):
+                if await _sendonly_cleanup_member(owner_number, member_number, tokens):
                     break
-                await cancel_invitation(_clean_bearer(tokens[0]), owner_number, member_number)
 
         await asyncio.sleep(8 if rate_limited_hits > 0 else 4)
         attempt += 1
@@ -4237,6 +4684,13 @@ async def run_sendonly_process(
     ])
     if stop_event.is_set() and not succeeded:
         await update_status(f"⏹️ تم إيقاف العملية بعد المحاولة {min(attempt, max_attempts)} من {max_attempts}.", reply_markup=final_kb)
+        sendonly_stats["total_attempts"] += 1
+        save_sendonly_stats()
+    elif aborted_no_session and not succeeded:
+        await update_status(
+            f"❌ لا توجد جلسة صالحة محفوظة للرقم {owner_number}. أعد تسجيل الدخول من /sendonly لحفظ الحساب.",
+            reply_markup=final_kb,
+        )
         sendonly_stats["total_attempts"] += 1
         save_sendonly_stats()
     elif not succeeded:
@@ -4473,7 +4927,7 @@ async def show_quick_account_switcher(update: Update, user_id: int, context: Con
         label = f"{num} ({acc_name})" if acc_name and acc_name not in GENERIC_ACCOUNT_NAMES else num
         if num == current_phone:
             label += " ✅ (النشط)"
-        elif get_valid_token(user_id, num) or get_saved_password(user_id, num):
+        elif has_saved_account_credentials(user_id, num):
             label += " 🔑"
         keyboard.append([InlineKeyboardButton(label, callback_data=f"use_num_{num}")])
 
@@ -4555,6 +5009,50 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_login_screen(update, user_id, context)
 
 
+async def handle_login_phone_entry(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, phone_clean: str
+) -> None:
+    """
+    نقطة موحدة لكل إدخال رقم في الشاشة الرئيسية أو شاشة الدخول:
+    - لو الرقم محفوظ في قاعدة البيانات (توكن صالح / Refresh / كلمة مرور) يدخل تلقائياً بدون باسورد (ويبدّل الحساب النشط لو لازم).
+    - لو جديد أو انتهت بياناته يطلب كلمة المرور مرة واحدة ثم يحفظ الحساب كاملاً للدخول التلقائي بعد كده.
+    """
+    if has_saved_account_credentials(user_id, phone_clean):
+        wait_msg = await update.message.reply_text("🔄 جاري التحقق من الحساب المحفوظ وتسجيل الدخول تلقائياً...")
+        auto = None
+        try:
+            auto = await try_auto_login_saved_account(user_id, phone_clean)
+        except Exception as e:
+            log_action(user_id, "AUTO_LOGIN_SAVED_FAIL", f"{phone_clean}: {e}")
+        if auto:
+            token, exp_dt, acc_name = auto
+            fallback_name = update.effective_user.first_name if update.effective_user and update.effective_user.first_name else "صديقي"
+            if not acc_name or acc_name in GENERIC_ACCOUNT_NAMES:
+                try:
+                    acc_name = await fetch_vodafone_customer_name(token, phone_clean, fallback_name)
+                except Exception:
+                    acc_name = acc_name or fallback_name
+            save_account_credentials(user_id, phone_clean, token, exp_dt, account_name=acc_name, make_active=True)
+            QUICK_DASH_CACHE.pop(phone_clean, None)
+            user_states.pop(user_id, None)
+            try:
+                await wait_msg.edit_text(
+                    f"✅ أهلاً بيك يـ {acc_name}، تم تسجيل الدخول تلقائياً للرقم {phone_clean} بدون كلمة مرور 🎉"
+                )
+            except Exception:
+                pass
+            await show_main_menu(update, user_id, context, force_refresh=True)
+            return
+        user_states[user_id] = {"state": "login_password", "phone": phone_clean}
+        try:
+            await wait_msg.edit_text("🔑 أدخل كلمة المرور (مرة واحدة فقط، وهنحفظ الحساب للدخول التلقائي بعد كده):")
+        except Exception:
+            await update.effective_chat.send_message("🔑 أدخل كلمة المرور:")
+        return
+    user_states[user_id] = {"state": "login_password", "phone": phone_clean}
+    await update.message.reply_text("🔑 أدخل كلمة المرور (مرة واحدة فقط، وهنحفظ الحساب للدخول التلقائي بعد كده):")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     if MAINTENANCE_MODE and not is_admin(user_id):
@@ -4630,7 +5128,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     if user_id not in user_states:
-        if get_user(user_id):
+        candidate = _normalize_arabic_digits(text)
+        valid_candidate, _ = validate_phone(candidate)
+        current_user = get_user(user_id)
+        if valid_candidate and (not current_user or candidate != current_user["phone"]):
+            await handle_login_phone_entry(update, context, user_id, candidate)
+            return
+        if current_user:
             await show_main_menu(update, user_id, context)
         else:
             await show_login_screen(update, user_id, context)
@@ -4644,8 +5148,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await safe_delete_message(update.message)
         try:
             member_token, expiry = await login_vodafone(member_phone, password)
-            save_token(user_id, member_phone, member_token, expiry)
-            save_password(user_id, member_phone, password, 168)
+            fallback_name = get_saved_account_name(user_id, member_phone) or (
+                update.effective_user.first_name if update.effective_user and update.effective_user.first_name else "صديقي"
+            )
+            try:
+                acc_name = await fetch_vodafone_customer_name(member_token, member_phone, fallback_name)
+            except Exception:
+                acc_name = fallback_name
+            save_account_credentials(
+                user_id, member_phone, member_token, expiry, password=password, account_name=acc_name, make_active=False
+            )
         except Exception:
             user_states.pop(user_id, None)
             await update.effective_chat.send_message("❌ فشل تسجيل الدخول للرقم. راجع كلمة المرور.")
@@ -4660,8 +5172,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if not valid:
             await update.message.reply_text(f"{msg}\nأرسل رقم الهاتف الصحيح:")
             return
-        user_states[user_id] = {"state": "login_password", "phone": phone_clean}
-        await update.message.reply_text("🔑 أدخل كلمة المرور:")
+        await handle_login_phone_entry(update, context, user_id, phone_clean)
         return
 
     if state in ("login_password", "switch_account_ask"):
@@ -4673,8 +5184,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             token, expiry = await login_vodafone(phone, password)
             fallback_name = update.effective_user.first_name if update.effective_user and update.effective_user.first_name else "صديقي"
             acc_name = await fetch_vodafone_customer_name(token, phone, fallback_name)
-            save_user(user_id, phone, token, expiry, acc_name)
-            save_password(user_id, phone, password, 168)
+            save_account_credentials(user_id, phone, token, expiry, password=password, account_name=acc_name, make_active=True)
             QUICK_DASH_CACHE.pop(phone, None)
             try:
                 await wait_msg.edit_text(f"✅ أهلاً بيك يـ {acc_name}، تم تسجيل الدخول للرقم {phone} بنجاح 🎉")
@@ -4700,8 +5210,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         try:
             member_token, exp = await login_vodafone(member_phone, password)
-            save_token(user_id, member_phone, member_token, exp)
-            save_password(user_id, member_phone, password, 168)
+            fallback_name = get_saved_account_name(user_id, member_phone) or "صديقي"
+            try:
+                acc_name = await fetch_vodafone_customer_name(member_token, member_phone, fallback_name)
+            except Exception:
+                acc_name = fallback_name
+            save_account_credentials(
+                user_id, member_phone, member_token, exp, password=password, account_name=acc_name, make_active=False
+            )
             if await accept_invitation(member_token, member_phone, owner["phone"]):
                 await update.effective_chat.send_message(f"✅ تم قبول الدعوة بنجاح للرقم {member_phone}")
                 await show_family_screen(update, user_id, context)
@@ -4967,7 +5483,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not re.fullmatch(r"01\d{9}", member_phone):
             await query.edit_message_text("❌ رقم غير صالح")
             return
-        if get_valid_token(user_id, member_phone) or get_saved_password(user_id, member_phone):
+        if has_saved_account_credentials(user_id, member_phone):
             await add_two_days(update, user_id, context, target_phone=member_phone)
             return
         user_states[user_id] = {"state": "add_two_days_member_password", "member_phone": member_phone}
@@ -5116,7 +5632,7 @@ def main() -> None:
         ],
         states={
             SENDONLY_SELECT_OWNER: [
-                CallbackQueryHandler(sendonly_select_owner, pattern="^(sendonly_use_current|sendonly_owner_|sendonly_manual)$")
+                CallbackQueryHandler(sendonly_select_owner, pattern=r"^(sendonly_use_current|sendonly_owner_\d+|sendonly_manual)$")
             ],
             SENDONLY_OWNER_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, sendonly_owner_password)],
             SENDONLY_OWNER_NUM: [MessageHandler(filters.TEXT & ~filters.COMMAND, sendonly_owner_num_manual)],
